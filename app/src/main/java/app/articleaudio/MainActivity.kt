@@ -1068,7 +1068,12 @@ private fun ArticleScreen(onBack: () -> Unit) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                     Text("Loading the article…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                preview.error.isNotEmpty() -> Text(preview.error, color = MaterialTheme.colorScheme.error)
+                preview.error.isNotEmpty() -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(preview.error, color = MaterialTheme.colorScheme.error)
+                    OutlinedButton(onClick = { Reader.openPreview(preview.title, preview.description, preview.thumbnail) }) {
+                        Text("Try again")
+                    }
+                }
                 article != null -> {
                     val minutes = maxOf(1, (article.totalChars / (Reader.CHARS_PER_SECOND * Reader.speed) / 60).toInt())
                     val words = preview.text.split(Regex("\\s+")).count { it.isNotBlank() }

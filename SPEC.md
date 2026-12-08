@@ -341,3 +341,14 @@ Suggested topics from History (owner, 18 November 2026; option 2 of two offered)
 - Unit tests: TopicPickerTest (7).
 Things raised with the owner as possibly forgotten (not built): a library backup/export (needed before switching to a private signing key, which forces a reinstall), a contact address in the app's requests to Wikipedia, testing on other phones, shared downloads on Android 9 and older, storage management.
 
+Owner reported (8 December 2026, first use in about a week): opening an article failed with "Wikipedia answered with HTTP 429" (too many requests).
+Cause: opening the app after a while sent a burst of roughly 50 requests in seconds (Home feed, about 8 topic-picture searches, History suggestions with up to 8 category lookups, and every picture on Home at once), and the app's User-Agent had no contact address, which Wikimedia limits much more strictly.
+
+Polite requests (owner, 8 December 2026): built, merged on a passing build at the owner's request, waiting for the owner to test.
+- Every request now goes through one path (WikipediaClient.request) and identifies the app as "ArticleAudio/<build> (https://github.com/gamesbyaaron/Article-Audio; text-to-speech reader for Android)". The owner chose the GitHub page as the contact.
+- At most two API requests and two picture downloads run at once (separate limits, so pictures cannot hold up an article).
+- On HTTP 429 or 503 the app reads Retry-After (RetryAfter.kt; a minute if missing, between 5 seconds and 10 minutes), remembers it across restarts (Prefs.wikiBlockedUntil) and sends nothing in the background until then. Something the user just asked for waits out a short slow-down (15 seconds or less) and retries once; otherwise it fails with "Wikipedia is busy right now. Try again in about a minute." The article page has a Try again button.
+- Background work is spread out: topic-tile pictures and History suggestions run one request at a time with half-second gaps, suggestions start three seconds after Home, and Home keeps its saved copy while the app is being asked to wait.
+- Unit tests: RetryAfterTest (6).
+- GitHub's MCP tools are no longer available in these sessions; pull requests are opened and merged with `gh api` REST calls.
+

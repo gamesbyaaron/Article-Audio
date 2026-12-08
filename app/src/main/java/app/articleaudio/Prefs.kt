@@ -30,6 +30,11 @@ object Prefs {
         get() = prefs.getFloat("ambientVolume", 0.4f)
         set(value) = prefs.edit().putFloat("ambientVolume", value).apply()
 
+    /** Until when Wikipedia asked the app to stop sending requests (milliseconds), kept across restarts. */
+    var wikiBlockedUntil: Long
+        get() = prefs.getLong("wikiBlockedUntil", 0L)
+        set(value) = prefs.edit().putLong("wikiBlockedUntil", value).apply()
+
     /** Whether the notification permission has been asked for, so it is only asked once. */
     var askedForNotifications: Boolean
         get() = prefs.getBoolean("askedForNotifications", false)

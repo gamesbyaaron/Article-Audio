@@ -5,14 +5,68 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.Semaphore
 
-/** Talks to English Wikipedia: article text, search suggestions and lead pictures. The app's only network use. */
+/**
+ * Talks to English Wikipedia: article text, search suggestions and lead pictures. The app's
+ * only network use. Every request identifies the app with a contact address, as Wikimedia
+ * asks; only a few run at once; and when Wikipedia says "too many requests" the app waits as
+ * long as it is told before asking again.
+ */
 object WikipediaClient {
-    private const val USER_AGENT = "ArticleAudio/0.1 (personal text-to-speech reader for Android)"
+    private val USER_AGENT =
+        "ArticleAudio/${BuildConfig.VERSION_CODE} (https://github.com/gamesbyaaron/Article-Audio; text-to-speech reader for Android)"
+
+    // Separate limits so a screen full of pictures cannot hold up loading an article.
+    private val apiGate = Semaphore(2, true)
+    private val imageGate = Semaphore(2, true)
 
     data class Article(val title: String, val text: String, val description: String = "")
 
-    class FetchException(message: String) : IOException(message)
+    open class FetchException(message: String) : IOException(message)
+
+    /** Wikipedia asked the app to slow down. */
+    class BusyException(seconds: Int) :
+        FetchException("Wikipedia is busy right now. Try again in ${RetryAfter.describe(seconds)}.")
+
+    /** True while the app is waiting because Wikipedia asked it to slow down. */
+    val isBusy: Boolean get() = System.currentTimeMillis() < Prefs.wikiBlockedUntil
+
+    /**
+     * Fetches [url]. An [important] request (something the user just asked for) waits out a
+     * short slow-down and retries once; a background one gives up straight away.
+     */
+    private fun request(url: String, important: Boolean, image: Boolean = false): ByteArray {
+        val gate = if (image) imageGate else apiGate
+        for (attempt in 0..1) {
+            val wait = Prefs.wikiBlockedUntil - System.currentTimeMillis()
+            if (wait > 0) {
+                if (!important || wait > 15_000) throw BusyException((wait / 1000).toInt())
+                Thread.sleep(wait)
+            }
+            gate.acquire()
+            val connection = URL(url).openConnection() as HttpURLConnection
+            try {
+                connection.connectTimeout = 15_000
+                connection.readTimeout = 30_000
+                connection.setRequestProperty("User-Agent", USER_AGENT)
+                val code = connection.responseCode
+                if (code == 429 || code == 503) {
+                    val seconds = RetryAfter.seconds(connection.getHeaderField("Retry-After"))
+                    Prefs.wikiBlockedUntil = System.currentTimeMillis() + seconds * 1000L
+                    DebugLog.e("Wikipedia asked the app to slow down (HTTP $code); waiting $seconds s")
+                    if (attempt == 0 && important && seconds <= 15) continue
+                    throw BusyException(seconds)
+                }
+                if (code != 200) throw FetchException("Wikipedia answered with HTTP $code")
+                return connection.inputStream.use { it.readBytes() }
+            } finally {
+                connection.disconnect()
+                gate.release()
+            }
+        }
+        throw BusyException(RetryAfter.DEFAULT_SECONDS)
+    }
 
     /** One search suggestion. */
     data class SearchResult(val title: String, val description: String, val thumbnail: String?)
@@ -71,9 +125,9 @@ object WikipediaClient {
     }
 
     /** Short descriptions and free-licensed thumbnails for several titles at once. */
-    fun details(titles: List<String>): Map<String, SearchResult> {
+    fun details(titles: List<String>, important: Boolean = true): Map<String, SearchResult> {
         if (titles.isEmpty()) return emptyMap()
-        val json = getJson(
+        val json = getJson(important = important, url =
             "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1" +
                 "&prop=pageimages|description&piprop=thumbnail&pithumbsize=320&pilicense=free" +
                 "&titles=" + URLEncoder.encode(titles.take(50).joinToString("|"), "UTF-8")
@@ -103,9 +157,9 @@ object WikipediaClient {
     }
 
     /** The visible Wikipedia categories of several articles at once, by title. */
-    fun categoriesFor(titles: List<String>): Map<String, List<String>> {
+    fun categoriesFor(titles: List<String>, important: Boolean = true): Map<String, List<String>> {
         if (titles.isEmpty()) return emptyMap()
-        val json = getJson(
+        val json = getJson(important = important, url =
             "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1" +
                 "&prop=categories&clshow=!hidden&cllimit=max" +
                 "&titles=" + URLEncoder.encode(titles.take(50).joinToString("|"), "UTF-8")
@@ -119,8 +173,8 @@ object WikipediaClient {
     }
 
     /** Articles in a Wikipedia category ("Category:Cold War conflicts"), with descriptions and free pictures. */
-    fun categoryMembers(category: String): List<SearchResult> {
-        val json = getJson(
+    fun categoryMembers(category: String, important: Boolean = true): List<SearchResult> {
+        val json = getJson(important = important, url =
             "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2" +
                 "&generator=categorymembers&gcmtype=page&gcmnamespace=0&gcmlimit=40" +
                 "&prop=pageimages|description&piprop=thumbnail&pithumbsize=120&pilicense=free" +
@@ -138,8 +192,8 @@ object WikipediaClient {
     }
 
     /** Articles about a topic, most relevant first, from Wikipedia's full-text search. */
-    fun searchTopic(query: String): List<SearchResult> {
-        val json = getJson(
+    fun searchTopic(query: String, important: Boolean = true): List<SearchResult> {
+        val json = getJson(important = important, url =
             "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2" +
                 "&generator=search&gsrnamespace=0&gsrlimit=20" +
                 "&prop=pageimages|description&piprop=thumbnail&pithumbsize=120&pilicense=free" +
@@ -162,8 +216,8 @@ object WikipediaClient {
      * The article's lead picture, only if it is under a free licence (Wikipedia also shows
      * non-free pictures, which may not be reused). Null if there is none.
      */
-    fun fetchPicture(title: String): Picture? {
-        val json = getJson(
+    fun fetchPicture(title: String, important: Boolean = true): Picture? {
+        val json = getJson(important = important, url =
             "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1" +
                 "&prop=pageimages&piprop=thumbnail|name&pithumbsize=320&pilicense=free" +
                 "&titles=" + URLEncoder.encode(title, "UTF-8")
@@ -172,7 +226,7 @@ object WikipediaClient {
         val source = page.optJSONObject("thumbnail")?.optString("source")?.ifEmpty { null } ?: return null
         val file = page.optString("pageimage").ifEmpty { null } ?: return null
 
-        val info = getJson(
+        val info = getJson(important = important, url =
             "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2" +
                 "&prop=imageinfo&iiprop=extmetadata&iiextmetadatafilter=Artist|LicenseShortName|NonFree" +
                 "&titles=" + URLEncoder.encode("File:$file", "UTF-8")
@@ -182,71 +236,33 @@ object WikipediaClient {
         fun value(key: String) = meta?.optJSONObject(key)?.optString("value")?.ifEmpty { null }
         if (value("NonFree")?.lowercase() == "true") return null
 
-        return Picture(getBytes(source), ImageCredit.line(value("Artist"), value("LicenseShortName")))
+        return Picture(request(source, important = false, image = true), ImageCredit.line(value("Artist"), value("LicenseShortName")))
     }
 
-    /** Downloads a picture, such as a search thumbnail. */
-    fun getBytes(url: String): ByteArray {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 30_000
-            connection.setRequestProperty("User-Agent", USER_AGENT)
-            val code = connection.responseCode
-            if (code != 200) throw FetchException("Picture download answered with HTTP $code")
-            return connection.inputStream.use { it.readBytes() }
-        } finally {
-            connection.disconnect()
-        }
-    }
+    /** Downloads a picture, such as a search thumbnail. Pictures are never urgent. */
+    fun getBytes(url: String): ByteArray = request(url, important = false, image = true)
 
-    private fun getJson(url: String): JSONObject {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 30_000
-            connection.setRequestProperty("User-Agent", USER_AGENT)
-            val code = connection.responseCode
-            if (code != 200) throw FetchException("Wikipedia answered with HTTP $code")
-            val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-            json.optJSONObject("error")?.let {
-                throw FetchException("Wikipedia error: ${it.optString("info", it.toString())}")
-            }
-            return json
-        } finally {
-            connection.disconnect()
+    private fun getJson(url: String, important: Boolean = true): JSONObject {
+        val json = JSONObject(request(url, important).toString(Charsets.UTF_8))
+        json.optJSONObject("error")?.let {
+            throw FetchException("Wikipedia error: ${it.optString("info", it.toString())}")
         }
+        return json
     }
 
     fun fetchPlainText(title: String): Article {
-        val url = URL(
+        val json = getJson(
             "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2" +
                 "&prop=extracts|description&explaintext=1&exsectionformat=wiki&redirects=1" +
                 "&titles=" + URLEncoder.encode(title, "UTF-8")
         )
-        val connection = url.openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 30_000
-            connection.setRequestProperty("User-Agent", USER_AGENT)
-            val code = connection.responseCode
-            if (code != 200) throw FetchException("Wikipedia answered with HTTP $code")
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
-
-            val json = JSONObject(body)
-            json.optJSONObject("error")?.let {
-                throw FetchException("Wikipedia error: ${it.optString("info", it.toString())}")
-            }
-            val pages = json.optJSONObject("query")?.optJSONArray("pages")
-                ?: throw FetchException("Unexpected answer from Wikipedia")
-            val page = pages.getJSONObject(0)
-            if (page.optBoolean("missing")) throw FetchException("No article called \"$title\"")
-            if (page.optBoolean("invalid")) throw FetchException("\"$title\" is not a valid article title")
-            val text = page.optString("extract")
-            if (text.isBlank()) throw FetchException("The article has no text to read")
-            return Article(page.optString("title", title), text, page.optString("description"))
-        } finally {
-            connection.disconnect()
-        }
+        val pages = json.optJSONObject("query")?.optJSONArray("pages")
+            ?: throw FetchException("Unexpected answer from Wikipedia")
+        val page = pages.getJSONObject(0)
+        if (page.optBoolean("missing")) throw FetchException("No article called \"$title\"")
+        if (page.optBoolean("invalid")) throw FetchException("\"$title\" is not a valid article title")
+        val text = page.optString("extract")
+        if (text.isBlank()) throw FetchException("The article has no text to read")
+        return Article(page.optString("title", title), text, page.optString("description"))
     }
 }
