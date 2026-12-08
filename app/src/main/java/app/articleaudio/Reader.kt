@@ -353,7 +353,7 @@ object Reader : Speaker.Listener {
     /** Looks for a free-licensed picture for the article. Runs on a background thread; never fails loudly. */
     private fun fetchPicture(entry: LibraryEntry) {
         try {
-            val picture = WikipediaClient.fetchPicture(entry.title)
+            val picture = WikipediaClient.fetchPicture(entry.title, important = false)
             Library.savePicture(entry.id, picture?.bytes, picture?.credit.orEmpty())
             DebugLog.i(
                 if (picture != null) "Picture for \"${entry.title}\": ${picture.bytes.size / 1024} KB. ${picture.credit}"

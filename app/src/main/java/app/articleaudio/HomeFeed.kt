@@ -73,6 +73,8 @@ object HomeFeed {
     fun refresh(force: Boolean = false) {
         val today = day(0)
         if (loading || (!force && loadedDay == today)) return
+        // Wikipedia asked the app to wait: keep showing the saved copy for now.
+        if (WikipediaClient.isBusy && featured != null) return
         loading = true
         problem = ""
         thread(name = "home") {
@@ -131,12 +133,17 @@ object HomeFeed {
         suggesting = true
         thread(name = "suggest") {
             try {
-                val categories = WikipediaClient.categoriesFor(recent.map { it.title })
+                // Let Home's own content load first, then work in the background.
+                Thread.sleep(3_000)
+                if (WikipediaClient.isBusy) throw WikipediaClient.BusyException(60)
+                val categories = WikipediaClient.categoriesFor(recent.map { it.title }, important = false)
                 val picked = TopicPicker.pick(recent.map { it.title to categories[it.title].orEmpty() })
                 val topics = picked.map { Topic(it.label, it.label, Category.of(it.label, it.label), it.category) }
                 val pictures = topics.mapNotNull { t ->
+                    if (WikipediaClient.isBusy) return@mapNotNull null
+                    Thread.sleep(PAUSE_MS)
                     try {
-                        WikipediaClient.categoryMembers(t.wikiCategory!!).firstNotNullOfOrNull { it.thumbnail }?.let { t.label to it }
+                        WikipediaClient.categoryMembers(t.wikiCategory!!, important = false).firstNotNullOfOrNull { it.thumbnail }?.let { t.label to it }
                     } catch (e: Throwable) {
                         null
                     }
@@ -188,13 +195,19 @@ object HomeFeed {
 
     /** For each topic, the first free picture among its top articles. Failures just leave the icon. */
     private fun topicPictures(): Map<String, String> = TOPICS.mapNotNull { topic ->
+        // One at a time with a pause, and not at all while Wikipedia has asked the app to wait.
+        if (WikipediaClient.isBusy) return@mapNotNull null
+        Thread.sleep(PAUSE_MS)
         try {
-            WikipediaClient.searchTopic(topic.query).firstNotNullOfOrNull { it.thumbnail }?.let { topic.label to it }
+            WikipediaClient.searchTopic(topic.query, important = false).firstNotNullOfOrNull { it.thumbnail }?.let { topic.label to it }
         } catch (t: Throwable) {
             DebugLog.e("No picture for topic ${topic.label}: ${t.message}")
             null
         }
     }.toMap()
+
+    /** Gap between background requests, so opening the app never sends a burst. */
+    private const val PAUSE_MS = 500L
 
     /** The date in UTC, as Wikipedia's feed uses: "2026/11/17". */
     private fun day(offsetDays: Int): String {
